@@ -159,7 +159,9 @@ function normalizeOrder(o) {
   // 已退款按 refundReason 展示具体原因，覆盖接口笼统 statusLabel
   const statusKey = status === 'REFUNDED'
     ? resolveRefundStatusKey(o.refundReason)
-    : (statusLabel || o.status || '');
+    : (['WON', 'SETTLED_WON', 'SETTLED'].includes(status) || statusLabel === '已结算'
+      ? '已收益'
+      : (statusLabel || o.status || ''));
   return {
     ...o,
     orderNo: o.orderNo || o.id,
@@ -194,7 +196,7 @@ function mapPurchaseStatusTone(status, statusLabel) {
   }
   if (status === 'PENDING_MATCH' || /预约中/.test(label)) return 'scheduled';
   if (['PLACED', 'PENDING', 'CREATED'].includes(status) || /待开奖|等结算/.test(label)) return 'pending';
-  if (['WON', 'SETTLED_WON', 'SETTLED'].includes(status) || /已结算|已获利|已中奖|已完成/.test(label)) {
+  if (['WON', 'SETTLED_WON', 'SETTLED'].includes(status) || /已收益|已结算|已获利|已中奖|已完成/.test(label)) {
     return 'completed';
   }
   return 'pending';

@@ -236,26 +236,26 @@ function statusBadgeTone(status, statusKey) {
   if (key === '等结算' || ['PENDING_MATCH', 'PLACED', 'PENDING', 'CREATED'].includes(s)) {
     return 'processing';
   }
-  if (key === '已结算' || ['WON', 'SETTLED_WON', 'SETTLED'].includes(s)) return 'completed';
+  if (key === '已收益' || key === '已结算' || ['WON', 'SETTLED_WON', 'SETTLED'].includes(s)) return 'completed';
   return 'unknown';
 }
 
 /** 角标文案（账务列表）
- * 下注中→等结算；未中→已失利；中了→已结算；用户取消→已取消；
+ * 下注中→等结算；未中→已失利；中了→已收益；用户取消→已取消；
  * 已退款按 refundReason 展示具体原因
  */
 function statusBadgeKey(status, state, refundReason) {
   const s = String(status || '').toUpperCase();
-  if (s === 'WON' || s === 'SETTLED_WON') return '已结算';
+  if (s === 'WON' || s === 'SETTLED_WON') return '已收益';
   if (s === 'LOST' || s === 'SETTLED_LOST') return '已失利';
-  // 笼统 SETTLED 按已结算展示
-  if (s === 'SETTLED') return '已结算';
+  // 笼统 SETTLED 视为已中奖，展示已收益
+  if (s === 'SETTLED') return '已收益';
   if (s === 'REFUNDED') return resolveRefundStatusKey(refundReason);
   if (['CANCELLED', 'CANCELED', 'FAILED', 'REJECTED', 'EXPIRED'].includes(s)) return '已取消';
   if (state === 'processing' || ['PENDING_MATCH', 'PLACED', 'PENDING', 'CREATED'].includes(s)) {
     return '等结算';
   }
-  if (state === 'completed') return '已结算';
+  if (state === 'completed') return '已收益';
   if (state === 'cancelled') return '已取消';
   return '';
 }
@@ -432,8 +432,8 @@ function normalizeOrder(o) {
     marketLabel,
     orderNo: orderNo ? (String(orderNo).startsWith('NO.') ? orderNo : `NO.${orderNo}`) : '',
     cancelable: state === 'processing',
-    // 角标「已结算」显示盈利；等结算 / 已失利 / 已退款等显示预估盈利
-    profitLabel: badgeKey === '已结算' ? '盈利' : '预估盈利',
+    // 角标「已收益」显示盈利；等结算 / 已失利 / 已退款等显示预估盈利
+    profitLabel: badgeKey === '已收益' || badgeKey === '已结算' ? '盈利' : '预估盈利',
     _raw: o,
   };
 }

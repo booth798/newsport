@@ -74,10 +74,10 @@ const statusClass = computed(() => {
   return `purchase-card__status--${tone}`;
 });
 
-/** 仅「已结算」显示「盈利」，其余状态统一「预估盈利」 */
+/** 中奖（已收益 / 已结算）显示「盈利」，其余状态统一「预估盈利」 */
 function isSettledProfitOrder(order) {
   const label = String(order?.statusKey || order?.statusLabel || '');
-  if (label === '已结算' || /已结算/.test(label)) return true;
+  if (label === '已收益' || label === '已结算' || /已收益|已结算/.test(label)) return true;
   const status = String(order?.status || '').toUpperCase();
   return ['WON', 'SETTLED_WON', 'SETTLED'].includes(status);
 }

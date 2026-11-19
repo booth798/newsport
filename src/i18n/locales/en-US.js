@@ -165,6 +165,7 @@ export default {
   已失利: 'Lost',
   等结算: 'Awaiting Settlement',
   已结算: 'Settled',
+  已收益: 'Earned',
   交易金额: 'Trade Amount',
   盈利: 'Profit',
   订单号码: 'Order No.',
