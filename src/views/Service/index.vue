@@ -53,6 +53,8 @@ const {
   retryConnect,
   sendText,
   sendImage,
+  sendVideo,
+  withdrawMessage,
   retryMessage,
   sendReadReceipt,
 } = useCustomerService();
@@ -241,6 +243,7 @@ watch(showEmojiPanel, (open) => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', handleDocumentClick);
+  if (withdrawClock) window.clearInterval(withdrawClock);
 });
 
 /* ─── 消息列表滚动 ─── */
@@ -248,6 +251,11 @@ const messagesEndRef = ref(null);
 const chatBodyRef = ref(null);
 // 图片选择 input
 const imageInputRef = ref(null);
+const videoInputRef = ref(null);
+/** 每 15 秒刷新一次，超过 5 分钟后收起撤回按钮 */
+const nowTick = ref(Date.now());
+const WITHDRAW_WINDOW_MS = 5 * 60 * 1000;
+let withdrawClock = null;
 
 function scrollToBottom() {
   messagesEndRef.value?.scrollIntoView({ behavior: 'smooth' });
@@ -314,6 +322,32 @@ async function handleImageSelected(event) {
   // 重置 input 以允许再次选择相同文件
   event.target.value = '';
   nextTick(scrollToBottom);
+}
+
+function openVideoPicker() {
+  videoInputRef.value?.click();
+}
+
+async function handleVideoSelected(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+  await sendVideo(file);
+  event.target.value = '';
+  nextTick(scrollToBottom);
+}
+
+function canWithdraw(msg) {
+  if (!isSelf(msg) || msg.serverMessageId == null) return false;
+  if (msg.sendState !== SendState.SENT && msg.sendState !== SendState.RECEIVED) return false;
+  return nowTick.value - Number(msg.createdAt || 0) <= WITHDRAW_WINDOW_MS;
+}
+
+function handleWithdraw(msg) {
+  withdrawMessage(msg.serverMessageId);
+}
+
+function playVideo(msg) {
+  msg.playing = true;
 }
 
 /* ─── 消息失败重试 ─── */
@@ -384,6 +418,9 @@ function handleChatScroll() {
 
 /* ─── 初始化：进入页面自动连接 ─── */
 onMounted(() => {
+  withdrawClock = window.setInterval(() => {
+    nowTick.value = Date.now();
+  }, 15_000);
   // 客服页为独立整屏（bare + guestPreview），进入时关闭可能残留的登录相关弹窗，避免遮挡聊天界面。
   appStore.closeLoginModal();
   appStore.closeLoginConfirm();
@@ -491,6 +528,32 @@ onMounted(() => {
                       </div>
                     </div>
 
+                    <!-- 视频消息：先展示封面和播放按钮，点击后用 video 播放 -->
+                    <div v-else-if="msg.contentType === ContentType.VIDEO" class="service-msg__video">
+                      <video
+                        v-if="msg.playing && msg.videoUrl"
+                        class="service-msg__video-player"
+                        :src="msg.videoUrl"
+                        :poster="msg.posterUrl || undefined"
+                        controls
+                        autoplay
+                        playsinline
+                      />
+                      <button
+                        v-else
+                        type="button"
+                        class="service-msg__video-poster"
+                        :aria-label="t('发送视频')"
+                        @click="playVideo(msg)"
+                      >
+                        <img v-if="msg.posterUrl" :src="msg.posterUrl" alt="" />
+                        <span class="service-msg__video-play" aria-hidden="true"></span>
+                      </button>
+                      <div v-if="isUploading(msg)" class="service-msg__image-overlay">
+                        <div class="service-spinner service-spinner--sm" />
+                      </div>
+                    </div>
+
                     <!-- 链接消息 -->
                     <a
                       v-else-if="msg.contentType === ContentType.LINK && msg.linkUrl"
@@ -506,6 +569,14 @@ onMounted(() => {
                     <p v-else class="service-msg__text">{{ msg.text }}</p>
                     <!-- 时间 + 发送状态（放在消息气泡内） -->
                     <div class="service-msg__meta">
+                      <button
+                        v-if="canWithdraw(msg)"
+                        type="button"
+                        class="service-msg__withdraw"
+                        @click="handleWithdraw(msg)"
+                      >
+                        {{ t('撤回') }}
+                      </button>
                       <span class="service-msg__time">{{ formatTime(msg.createdAt) }}</span>
                       <!-- 发送失败标记 & 重试按钮 -->
                       <button
@@ -540,6 +611,13 @@ onMounted(() => {
             accept="image/png,image/jpeg,image/gif,image/bmp,image/webp"
             class="service-image-input"
             @change="handleImageSelected"
+          />
+          <input
+            ref="videoInputRef"
+            type="file"
+            accept="video/*"
+            class="service-image-input"
+            @change="handleVideoSelected"
           />
 
           <div class="service-reply-composer">
@@ -601,6 +679,20 @@ onMounted(() => {
               >
                 <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
                   <path d="M19.9746 3.41016C20.9918 3.41016 21.8165 4.23491 21.8164 5.25195V18.75C21.8164 19.7671 20.9918 20.5917 19.9746 20.5918H4.02148C3.00432 20.5918 2.17969 19.7673 2.17969 18.75V5.25195C2.17969 4.23479 3.00444 3.41016 4.02148 3.41016H19.9746ZM15.8291 11.8018C14.3576 11.8018 12.6575 13.1378 11.0137 14.4297C9.39313 15.7037 7.86225 16.9062 6.43262 16.9062C5.20695 16.9062 4.14315 16.3591 3.40723 15.8379V18.751C3.40726 18.9138 3.47178 19.0704 3.58691 19.1855C3.70193 19.3004 3.85794 19.3651 4.02051 19.3652H19.9756C20.1381 19.3651 20.2942 19.3004 20.4092 19.1855C20.5243 19.0704 20.5888 18.9138 20.5889 18.751V14.1377L20.5791 14.1465C20.5461 14.1091 18.4588 11.8018 15.8291 11.8018ZM4.02051 4.6377C3.85784 4.63786 3.70197 4.70238 3.58691 4.81738C3.47185 4.9324 3.40745 5.0883 3.40723 5.25098V14.2471C3.81657 14.6427 5.02327 15.6787 6.43262 15.6787C7.43755 15.6785 8.86984 14.5524 10.2549 13.4639C12.0628 12.0429 13.9328 10.5732 15.8291 10.5732C17.8856 10.5733 19.5999 11.6672 20.5889 12.4785V5.25098C20.5888 5.08832 20.5242 4.93242 20.4092 4.81738C20.2942 4.70237 20.1382 4.63783 19.9756 4.6377H4.02051ZM7.27148 6.88672C8.63589 6.88672 9.74217 7.99291 9.74219 9.35742C9.74219 10.7219 8.6359 11.8281 7.27148 11.8281C5.90697 11.8281 4.80078 10.7219 4.80078 9.35742C4.80078 7.99292 5.90698 6.88673 7.27148 6.88672ZM7.28027 8.12012C6.60117 8.12032 6.05078 8.67133 6.05078 9.35059C6.05079 10.0298 6.60118 10.5809 7.28027 10.5811C7.95954 10.5811 8.51073 10.03 8.51074 9.35059C8.51074 8.6712 7.95977 8.12012 7.28027 8.12012Z" fill="var(--theme-text)"/>
+                </svg>
+              </button>
+
+              <button
+                type="button"
+                class="service-image-btn"
+                :disabled="!isConnected"
+                :title="t('发送视频')"
+                :aria-label="t('发送视频')"
+                @click="openVideoPicker"
+              >
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                  <path d="M4.5 6.75C4.5 5.50736 5.50736 4.5 6.75 4.5H13.25C14.4926 4.5 15.5 5.50736 15.5 6.75V17.25C15.5 18.4926 14.4926 19.5 13.25 19.5H6.75C5.50736 19.5 4.5 18.4926 4.5 17.25V6.75Z" stroke="var(--theme-text)" stroke-width="1.6"/>
+                  <path d="M15.5 10.2L19.1 8.1C19.6 7.81 20.2 8.17 20.2 8.75V15.25C20.2 15.83 19.6 16.19 19.1 15.9L15.5 13.8V10.2Z" stroke="var(--theme-text)" stroke-width="1.6" stroke-linejoin="round"/>
                 </svg>
               </button>
 
@@ -1202,23 +1294,84 @@ onMounted(() => {
   }
 }
 
+.service-msg__video {
+  position: relative;
+  overflow: hidden;
+  border-radius: 8px;
+  line-height: 0;
+}
+
+.service-msg__video-player,
+.service-msg__video-poster img {
+  display: block;
+  width: 200px;
+  max-width: 100%;
+  max-height: 280px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: #111;
+}
+
+.service-msg__video-poster {
+  position: relative;
+  display: block;
+  padding: 0;
+  border: 0;
+  background: #111;
+  cursor: pointer;
+}
+
+.service-msg__video-play {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.55);
+  transform: translate(-50%, -50%);
+
+  &::after {
+    content: '';
+    position: absolute;
+    top: 10px;
+    left: 14px;
+    border-style: solid;
+    border-width: 8px 0 8px 12px;
+    border-color: transparent transparent transparent #fff;
+  }
+}
+
 .service-msg__meta {
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  margin-top: 4px;
-
-  .service-msg--self & {
-    justify-content: flex-end;
-  }
+  margin-top: 2px;
 }
 
 .service-msg__time {
   color: rgba(var(--theme-text-rgb), 0.42);
-  font-size: 11px;
+  font-size: 10px;
+  line-height: 1;
 
   .service-msg--self & {
     color: rgba(255, 255, 255, 0.72);
+  }
+}
+
+.service-msg__withdraw {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: rgba(var(--theme-text-rgb), 0.45);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+
+  .service-msg--self & {
+    color: rgba(255, 255, 255, 0.8);
   }
 }
 

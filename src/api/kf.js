@@ -224,3 +224,31 @@ export async function kfUploadImage(kfBase, token, file) {
   if (!payload.url) throw new Error(payload.msg || '图片上传结果缺少 url');
   return payload;
 }
+
+/**
+ * POST /kefu/chat/file/uploadVideo.json（匿名上传视频）
+ * FormData 只传 file。成功取 url；失败展示 msg；HTTP 413 视为超出大小限制。
+ */
+export async function kfUploadVideo(kfBase, file) {
+  const url = `${normalizeKfBase(kfBase)}kefu/chat/file/uploadVideo.json`;
+  const formData = new FormData();
+  formData.append('file', file);
+  if (__DEV__) console.log('[KF] uploadVideo.json', { url, fileName: file.name, size: file.size });
+  const res = await fetch(url, { method: 'POST', body: formData });
+  let json = {};
+  try {
+    json = await res.json();
+  } catch {
+    json = {};
+  }
+  if (res.status === 413) {
+    throw new Error(json.msg || json.message || 'VIDEO_TOO_LARGE');
+  }
+  const payload = json.data || json.resultData || json;
+  if (!res.ok || (json.result != null && json.result !== 1)) {
+    throw new Error(payload?.msg || json.msg || json.message || '视频上传失败');
+  }
+  const videoUrl = payload?.url || json.url;
+  if (!videoUrl) throw new Error(payload?.msg || json.msg || '视频上传结果缺少 url');
+  return { ...payload, url: videoUrl };
+}

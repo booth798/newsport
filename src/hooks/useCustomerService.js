@@ -5,7 +5,8 @@
  * Web 端不做 Room 本地持久化，消息仅保留在内存中；
  * 离线消息依赖 CONNECT 帧的 lastMessageId 由服务端补发。
  */
-import { ref, reactive, computed, onBeforeUnmount } from 'vue';
+import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { useUserStore } from '@/store/modules/user';
 import { useAppStore } from '@/store/modules/app';
 import {
@@ -16,11 +17,13 @@ import {
   kfInitVisitor,
   kfGetConfig,
   kfUploadImage,
+  kfUploadVideo,
   buildKfWebSocketUrl,
   buildKfImageUrl,
 } from '@/api/kf';
 import { SITE_CONFIG } from '@/config/site';
 import { useKfWebSocket, KfConnectionState } from './useKfWebSocket';
+import { useToast } from './useToast';
 
 const __DEV__ = import.meta.env.DEV;
 
@@ -28,7 +31,13 @@ const __DEV__ = import.meta.env.DEV;
 const MESSAGE_ACK_TIMEOUT_MS = 15_000;
 const AUTO_REPLY_INTERVAL_MS = 10 * 60 * 1_000;
 const MAX_IMAGE_SIZE = 10 * 1024 * 1024; // 10MB
+const MAX_VIDEO_SIZE = 100 * 1024 * 1024; // 100MB
+const WITHDRAW_WINDOW_MS = 5 * 60 * 1000;
 const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/bmp', 'image/webp'];
+/** 已撤回的服务端 messageId，用于离线通知幂等，并挡住历史回放再次插入 */
+const KF_WITHDRAWN_KEY = 'mysport:kf-withdrawn-ids';
+/** 当前会话消息缓存，撤回时同步删掉 */
+const KF_MSG_CACHE_KEY = 'mysport:kf-message-cache';
 
 // 访客身份：未登录时也允许连接客服（对齐 Android SportsOnlineServiceHost 的 guest 分支）。
 // 用持久化到 localStorage 的稳定随机 id 充当浏览器「设备指纹」，
@@ -62,6 +71,7 @@ export const MessageDirection = Object.freeze({
 export const ContentType = Object.freeze({
   TEXT: 'TEXT',
   IMAGE: 'IMAGE',
+  VIDEO: 'VIDEO',
   LINK: 'LINK',
   SYSTEM: 'SYSTEM',
   UNKNOWN: 'UNKNOWN',
@@ -84,9 +94,73 @@ function generateTempId() {
 /**
  * @returns 客服协调器的响应式状态与操作方法
  */
+function loadWithdrawnIds() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(KF_WITHDRAWN_KEY) || '[]');
+    return new Set((Array.isArray(raw) ? raw : []).map((id) => String(id)));
+  } catch {
+    return new Set();
+  }
+}
+
+function saveWithdrawnIds(ids) {
+  try {
+    localStorage.setItem(KF_WITHDRAWN_KEY, JSON.stringify([...ids]));
+  } catch { /* 缓存写失败不影响聊天 */ }
+}
+
+/** 读取本地视频时长、宽高，并截一帧做封面 */
+function readVideoMeta(file) {
+  return new Promise((resolve, reject) => {
+    const objectUrl = URL.createObjectURL(file);
+    const video = document.createElement('video');
+    video.preload = 'auto';
+    video.muted = true;
+    video.playsInline = true;
+    video.src = objectUrl;
+
+    const fail = () => {
+      URL.revokeObjectURL(objectUrl);
+      reject(new Error('VIDEO_UNREADABLE'));
+    };
+
+    video.onerror = fail;
+    video.onloadeddata = () => {
+      const duration = Number.isFinite(video.duration) ? Math.round(video.duration) : 0;
+      const width = video.videoWidth || 0;
+      const height = video.videoHeight || 0;
+      const canvas = document.createElement('canvas');
+      canvas.width = width || 320;
+      canvas.height = height || 180;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        fail();
+        return;
+      }
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob((blob) => {
+        URL.revokeObjectURL(objectUrl);
+        if (!blob) {
+          reject(new Error('VIDEO_UNREADABLE'));
+          return;
+        }
+        resolve({
+          duration,
+          width: canvas.width,
+          height: canvas.height,
+          posterFile: new File([blob], 'poster.jpg', { type: 'image/jpeg' }),
+        });
+      }, 'image/jpeg', 0.82);
+    };
+  });
+}
+
 export function useCustomerService() {
   const userStore = useUserStore();
   const appStore = useAppStore();
+  const { t } = useI18n();
+  const toast = useToast();
+  const withdrawnIds = loadWithdrawnIds();
 
   /* ─── 响应式状态 ─── */
   const messages = ref([]);
@@ -99,6 +173,8 @@ export function useCustomerService() {
   /* ─── 内部状态 ─── */
   let visitorToken = null;
   let visitorAccount = null;
+  /** EXTEND 视频帧的 sendId：登录用户 ID，访客用 token */
+  let selfSendId = null;
   let receiveId = null;
   let kfBase = null;
   let entryLinkCode = null;
@@ -136,6 +212,29 @@ export function useCustomerService() {
       text: '',
       extend: { name: 'image', url: remoteUrl, tempId },
     });
+  }
+
+  /** 视频 EXTEND：封面走原图片上传，name 固定为 video */
+  function buildVideoFrame(meta, tempId) {
+    return buildFrame('EXTEND', {
+      sendId: selfSendId,
+      receiveId,
+      text: '',
+      time: Date.now(),
+      extend: {
+        name: 'video',
+        url: meta.url,
+        poster: meta.poster,
+        duration: meta.duration,
+        width: meta.width,
+        height: meta.height,
+        tempId,
+      },
+    });
+  }
+
+  function buildWithdrawFrame(messageId) {
+    return buildFrame('WITHDRAW', { messageId });
   }
 
   function buildAutoReplyFrame() {
@@ -219,6 +318,9 @@ export function useCustomerService() {
       const identity = await resolveConnectIdentity();
       if (gen !== generation) return;
       visitorAccount = identity.account;
+      selfSendId = identity.identityKey.startsWith('guest:')
+        ? null
+        : String(identity.identityKey);
 
       // 确保公开配置已加载
       await appStore.loadPublicConfig();
@@ -254,7 +356,9 @@ export function useCustomerService() {
       }
 
       visitorToken = await generateVisitorToken(identity.identityKey);
+      if (!selfSendId) selfSendId = visitorToken;
       if (gen !== generation) return;
+      restoreMessageCache();
 
       // 访客昵称追加 token 后四位，便于客服区分不同访客
       if (identity.identityKey.startsWith('guest:')) {
@@ -343,10 +447,12 @@ export function useCustomerService() {
         handleAck(json);
         break;
       case 'WITHDRAW_NOTICE':
+      case 'WITHDRAW_SYNC':
         handleWithdraw(json);
         break;
       case 'ERROR': {
         const msg = json.message || '';
+        if (msg) toast.error(msg);
         if (msg.includes('not connected') || msg.includes('receiveId does not match')) {
           // 重启连接
           ws.disconnect();
@@ -378,7 +484,8 @@ export function useCustomerService() {
       : (json.extend || null);
     const text = json.text || extend?.text || '';
     const clientTempId = extend?.tempId || json.tempId;
-    const serverMessageId = json.messageId;
+    const serverMessageId = json.messageId ?? extend?.messageId;
+    if (serverMessageId != null && withdrawnIds.has(String(serverMessageId))) return;
     // 保存服务端 localId，撤回通知通过该字段定位原消息。
     const serverLocalId = json.localId || extend?.localId || null;
 
@@ -396,7 +503,7 @@ export function useCustomerService() {
     }
 
     // 按 serverMessageId 去重
-    if (serverMessageId && messages.value.some((m) => m.serverMessageId === serverMessageId)) {
+    if (serverMessageId != null && messages.value.some((m) => m.serverMessageId != null && String(m.serverMessageId) === String(serverMessageId))) {
       return;
     }
 
@@ -412,6 +519,13 @@ export function useCustomerService() {
       contentType,
       text,
       imageUrl: contentType === ContentType.IMAGE ? resolveImagePath(extend?.url) : null,
+      videoUrl: contentType === ContentType.VIDEO ? resolveImagePath(extend?.url) : null,
+      posterUrl: contentType === ContentType.VIDEO ? resolveImagePath(extend?.poster) : null,
+      remoteVideoPath: contentType === ContentType.VIDEO ? (extend?.url || null) : null,
+      remotePosterPath: contentType === ContentType.VIDEO ? (extend?.poster || null) : null,
+      videoDuration: contentType === ContentType.VIDEO ? Number(extend?.duration) || 0 : null,
+      videoWidth: contentType === ContentType.VIDEO ? Number(extend?.width) || 0 : null,
+      videoHeight: contentType === ContentType.VIDEO ? Number(extend?.height) || 0 : null,
       linkUrl: extend?.url && contentType === ContentType.LINK ? extend.url : null,
       linkType: extend?.type || null,
       sendState: SendState.RECEIVED,
@@ -434,6 +548,7 @@ export function useCustomerService() {
     if (frameType === 'SYSTEM') return ContentType.SYSTEM;
     if (frameType === 'MSG') return ContentType.TEXT;
     if (extend?.name === 'image') return ContentType.IMAGE;
+    if (extend?.name === 'video') return ContentType.VIDEO;
     if (extend?.name === 'link') return ContentType.LINK;
     return ContentType.UNKNOWN;
   }
@@ -531,35 +646,37 @@ export function useCustomerService() {
     const extend = typeof json.extend === 'string' ? tryParseJson(json.extend) : (json.extend || null);
     const localIdFields = ['localId', 'serverLocalId', 'withdrawLocalId', 'targetLocalId'];
     const msgIdFields = ['targetMessageId', 'withdrawMessageId', 'messageId'];
+    const seen = new Set();
 
-    // 撤回通知可能把 localId 放在 extend 中，统一转字符串避免类型差异导致匹配失败。
+    const dropByMessageId = (val) => {
+      if (val == null || !String(val).trim()) return false;
+      const targetId = String(val);
+      if (seen.has(targetId)) return false;
+      seen.add(targetId);
+      // 重复通知只记一次，消息不在列表里也要挡住后续历史回放
+      withdrawnIds.add(targetId);
+      saveWithdrawnIds(withdrawnIds);
+      const idx = messages.value.findIndex(
+        (m) => m.serverMessageId != null && String(m.serverMessageId) === targetId,
+      );
+      if (idx >= 0) messages.value.splice(idx, 1);
+      persistMessageCache();
+      return true;
+    };
+
+    // 通知可能只带 localId，先换成服务端 messageId 再删，方便和历史回放对齐
     for (const field of localIdFields) {
       const val = extend?.[field] ?? json[field];
-      if (val != null && String(val).trim()) {
-        const targetId = String(val);
-        const idx = messages.value.findIndex(
-          (m) => m.serverLocalId != null && String(m.serverLocalId) === targetId,
-        );
-        if (idx >= 0) {
-          messages.value.splice(idx, 1);
-          return;
-        }
-      }
+      if (val == null || !String(val).trim()) continue;
+      const targetId = String(val);
+      const hit = messages.value.find(
+        (m) => m.serverLocalId != null && String(m.serverLocalId) === targetId,
+      );
+      if (hit?.serverMessageId != null) dropByMessageId(hit.serverMessageId);
     }
 
-    // 按 serverMessageId 删除
     for (const field of msgIdFields) {
-      const val = extend?.[field] ?? json[field];
-      if (val != null && String(val).trim()) {
-        const targetId = String(val);
-        const idx = messages.value.findIndex(
-          (m) => m.serverMessageId != null && String(m.serverMessageId) === targetId,
-        );
-        if (idx >= 0) {
-          messages.value.splice(idx, 1);
-          return;
-        }
-      }
+      dropByMessageId(extend?.[field] ?? json[field]);
     }
   }
 
@@ -683,6 +800,95 @@ export function useCustomerService() {
     }
   }
 
+  /* ─── 发送视频：封面走图片接口，视频走 uploadVideo.json ─── */
+
+  async function sendVideo(file) {
+    if (!file) return;
+    if (file.size > MAX_VIDEO_SIZE) {
+      toast.error(t('视频过大'));
+      return;
+    }
+
+    const gen = generation;
+    const isConnected = connectionState.value === KfConnectionState.CONNECTED;
+    const tempId = generateTempId();
+    const localUrl = URL.createObjectURL(file);
+
+    const msg = reactive({
+      clientTempId: tempId,
+      serverMessageId: null,
+      direction: MessageDirection.TO_OPERATOR,
+      contentType: ContentType.VIDEO,
+      text: '',
+      imageUrl: null,
+      videoUrl: localUrl,
+      posterUrl: '',
+      localVideoUrl: localUrl,
+      remoteVideoPath: null,
+      remotePosterPath: null,
+      videoDuration: 0,
+      videoWidth: 0,
+      videoHeight: 0,
+      playing: false,
+      sendState: isConnected ? SendState.UPLOADING : SendState.FAILED,
+      errorMessage: isConnected ? '' : '客服当前未连接，请点击重试',
+      createdAt: Date.now(),
+    });
+    messages.value.push(msg);
+    if (!isConnected) return;
+
+    try {
+      const meta = await readVideoMeta(file);
+      if (gen !== generation) return;
+      msg.videoDuration = meta.duration;
+      msg.videoWidth = meta.width;
+      msg.videoHeight = meta.height;
+
+      const poster = await kfUploadImage(kfBase, visitorToken, meta.posterFile);
+      if (gen !== generation) return;
+      msg.remotePosterPath = poster.url;
+      msg.posterUrl = resolveImagePath(poster.url);
+
+      const uploaded = await kfUploadVideo(kfBase, file);
+      if (gen !== generation) return;
+      msg.remoteVideoPath = uploaded.url;
+      msg.videoUrl = resolveImagePath(uploaded.url) || uploaded.url;
+      msg.sendState = SendState.SENDING;
+
+      const queued = ws.send(buildVideoFrame({
+        url: uploaded.url,
+        poster: poster.url,
+        duration: meta.duration,
+        width: meta.width,
+        height: meta.height,
+      }, tempId));
+      msg.sendState = queued ? SendState.SUBMITTED : SendState.FAILED;
+      if (!queued) msg.errorMessage = t('发送失败');
+      if (queued) scheduleAckTimeout(tempId, gen);
+    } catch (e) {
+      if (gen !== generation) return;
+      msg.sendState = SendState.FAILED;
+      const raw = e?.message || '';
+      msg.errorMessage = raw === 'VIDEO_TOO_LARGE'
+        ? t('视频过大')
+        : raw === 'VIDEO_UNREADABLE'
+          ? t('视频读取失败')
+          : (raw || t('发送失败'));
+      toast.error(msg.errorMessage);
+    }
+  }
+
+  /**
+   * 撤回本人消息。messageId 只用服务端 ID（MSG_ACK.extend.messageId 或历史记录 ID）。
+   * 5 分钟窗口由界面控制按钮，服务端拒绝时保留原消息并展示 ERROR.message。
+   */
+  function withdrawMessage(serverMessageId) {
+    if (serverMessageId == null || !String(serverMessageId).trim()) return false;
+    if (connectionState.value !== KfConnectionState.CONNECTED) return false;
+    const id = /^\d+$/.test(String(serverMessageId)) ? Number(serverMessageId) : serverMessageId;
+    return ws.send(buildWithdrawFrame(id));
+  }
+
   /* ─── 重试单条消息（对齐 retry） ─── */
 
   function retryMessage(clientTempId) {
@@ -705,6 +911,20 @@ export function useCustomerService() {
         // 需要重新上传（Web 端无法保留原始 File，标记失败提示重新选择）
         msg.sendState = SendState.FAILED;
         msg.errorMessage = '本地图片已失效，请重新选择';
+        return false;
+      }
+    } else if (msg.contentType === ContentType.VIDEO) {
+      if (msg.remoteVideoPath) {
+        queued = ws.send(buildVideoFrame({
+          url: msg.remoteVideoPath,
+          poster: msg.remotePosterPath,
+          duration: msg.videoDuration,
+          width: msg.videoWidth,
+          height: msg.videoHeight,
+        }, clientTempId));
+      } else {
+        msg.sendState = SendState.FAILED;
+        msg.errorMessage = '本地视频已失效，请重新选择';
         return false;
       }
     }
@@ -747,6 +967,65 @@ export function useCustomerService() {
     disconnect();
   });
 
+  /* ─── 本地消息缓存：撤回通知要能删掉缓存，历史回放不再插入 ─── */
+
+  function persistMessageCache() {
+    if (!visitorToken) return;
+    try {
+      const payload = {
+        token: visitorToken,
+        messages: messages.value
+          .filter((m) => m.sendState === SendState.SENT || m.sendState === SendState.RECEIVED)
+          .map((m) => ({
+            clientTempId: m.clientTempId,
+            serverMessageId: m.serverMessageId,
+            serverLocalId: m.serverLocalId || null,
+            direction: m.direction,
+            contentType: m.contentType,
+            text: m.text || '',
+            imageUrl: m.remoteImagePath ? resolveImagePath(m.remoteImagePath) : (m.imageUrl || null),
+            remoteImagePath: m.remoteImagePath || null,
+            videoUrl: m.remoteVideoPath ? (resolveImagePath(m.remoteVideoPath) || m.videoUrl) : (m.videoUrl || null),
+            posterUrl: m.remotePosterPath ? resolveImagePath(m.remotePosterPath) : (m.posterUrl || null),
+            remoteVideoPath: m.remoteVideoPath || null,
+            remotePosterPath: m.remotePosterPath || null,
+            videoDuration: m.videoDuration ?? null,
+            videoWidth: m.videoWidth ?? null,
+            videoHeight: m.videoHeight ?? null,
+            linkUrl: m.linkUrl || null,
+            linkType: m.linkType || null,
+            sendState: m.sendState,
+            createdAt: m.createdAt,
+          })),
+      };
+      localStorage.setItem(KF_MSG_CACHE_KEY, JSON.stringify(payload));
+    } catch { /* 缓存写失败不影响聊天 */ }
+  }
+
+  function restoreMessageCache() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(KF_MSG_CACHE_KEY) || 'null');
+      if (!raw || raw.token !== visitorToken || !Array.isArray(raw.messages)) return;
+      const existing = new Set(messages.value.map((m) => String(m.serverMessageId || m.clientTempId)));
+      raw.messages.forEach((item) => {
+        if (item.serverMessageId != null && withdrawnIds.has(String(item.serverMessageId))) return;
+        const key = String(item.serverMessageId || item.clientTempId);
+        if (existing.has(key)) return;
+        messages.value.push(reactive({
+          ...item,
+          playing: false,
+          errorMessage: '',
+          imageUrl: item.remoteImagePath ? resolveImagePath(item.remoteImagePath) : item.imageUrl,
+          videoUrl: item.remoteVideoPath ? (resolveImagePath(item.remoteVideoPath) || item.videoUrl) : item.videoUrl,
+          posterUrl: item.remotePosterPath ? resolveImagePath(item.remotePosterPath) : item.posterUrl,
+        }));
+      });
+      messages.value.sort((a, b) => Number(a.createdAt || 0) - Number(b.createdAt || 0));
+    } catch { /* 缓存损坏则忽略 */ }
+  }
+
+  watch(messages, () => persistMessageCache(), { deep: true });
+
   /* ─── 工具函数 ─── */
 
   function tryParseJson(str) {
@@ -778,6 +1057,10 @@ export function useCustomerService() {
     sendText,
     /** 发送图片消息 */
     sendImage,
+    /** 发送视频消息 */
+    sendVideo,
+    /** 撤回本人消息（服务端 messageId） */
+    withdrawMessage,
     /** 重试失败消息 */
     retryMessage,
     /** 发送已读回执 */
