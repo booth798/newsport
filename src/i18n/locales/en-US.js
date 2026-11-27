@@ -517,6 +517,7 @@ export default {
   发送图片: 'Send image',
   发送视频: 'Send video',
   撤回: 'Recall',
+  撤回中: 'Recalling',
   视频过大: 'Video must be 100MB or smaller',
   视频读取失败: 'Unable to read this video',
   封面上传失败: 'Failed to upload the video cover',

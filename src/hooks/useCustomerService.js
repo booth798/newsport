@@ -451,6 +451,12 @@ export function useCustomerService() {
         handleWithdraw(json);
         break;
       case 'ERROR': {
+        // 撤回失败只取消这一条的「撤回中」，其他 ERROR 不改撤回状态
+        if (json.operation === 'WITHDRAW') {
+          clearWithdrawing(json.messageId);
+          if (json.message) toast.error(json.message);
+          break;
+        }
         const msg = json.message || '';
         if (msg) toast.error(msg);
         if (msg.includes('not connected') || msg.includes('receiveId does not match')) {
@@ -882,11 +888,30 @@ export function useCustomerService() {
    * 撤回本人消息。messageId 只用服务端 ID（MSG_ACK.extend.messageId 或历史记录 ID）。
    * 5 分钟窗口由界面控制按钮，服务端拒绝时保留原消息并展示 ERROR.message。
    */
+  function findMessageByServerId(messageId) {
+    if (messageId == null || !String(messageId).trim()) return null;
+    const targetId = String(messageId);
+    return messages.value.find(
+      (item) => item.serverMessageId != null && String(item.serverMessageId) === targetId,
+    ) || null;
+  }
+
+  /** 撤回失败：按 messageId 取消「撤回中」，原消息保留 */
+  function clearWithdrawing(messageId) {
+    const msg = findMessageByServerId(messageId);
+    if (msg) msg.withdrawing = false;
+  }
+
   function withdrawMessage(serverMessageId) {
     if (serverMessageId == null || !String(serverMessageId).trim()) return false;
     if (connectionState.value !== KfConnectionState.CONNECTED) return false;
+    const msg = findMessageByServerId(serverMessageId);
+    if (msg?.withdrawing) return false;
+    if (msg) msg.withdrawing = true;
     const id = /^\d+$/.test(String(serverMessageId)) ? Number(serverMessageId) : serverMessageId;
-    return ws.send(buildWithdrawFrame(id));
+    const queued = ws.send(buildWithdrawFrame(id));
+    if (!queued && msg) msg.withdrawing = false;
+    return queued;
   }
 
   /* ─── 重试单条消息（对齐 retry） ─── */

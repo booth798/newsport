@@ -567,16 +567,8 @@ onMounted(() => {
 
                     <!-- 其他类型 fallback -->
                     <p v-else class="service-msg__text">{{ msg.text }}</p>
-                    <!-- 时间 + 发送状态（放在消息气泡内） -->
+                    <!-- 时间放在正文右下角 -->
                     <div class="service-msg__meta">
-                      <button
-                        v-if="canWithdraw(msg)"
-                        type="button"
-                        class="service-msg__withdraw"
-                        @click="handleWithdraw(msg)"
-                      >
-                        {{ t('撤回') }}
-                      </button>
                       <span class="service-msg__time">{{ formatTime(msg.createdAt) }}</span>
                       <!-- 发送失败标记 & 重试按钮 -->
                       <button
@@ -589,6 +581,16 @@ onMounted(() => {
                         !
                       </button>
                     </div>
+                  </div>
+                  <div v-if="canWithdraw(msg) || msg.withdrawing" class="service-msg__actions">
+                    <button
+                      type="button"
+                      class="service-msg__withdraw"
+                      :disabled="msg.withdrawing"
+                      @click="handleWithdraw(msg)"
+                    >
+                      {{ msg.withdrawing ? t('撤回中') : t('撤回') }}
+                    </button>
                   </div>
                 </div>
 
@@ -1361,17 +1363,26 @@ onMounted(() => {
   }
 }
 
+.service-msg__actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+}
+
 .service-msg__withdraw {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: rgba(var(--theme-text-rgb), 0.45);
-  font-size: 10px;
-  line-height: 1;
+  height: 22px;
+  padding: 0 10px;
+  border: 1px solid rgba(var(--theme-text-rgb), 0.16);
+  border-radius: 11px;
+  background: #fff;
+  color: rgba(var(--theme-text-rgb), 0.62);
+  font-size: 11px;
+  line-height: 20px;
   cursor: pointer;
 
-  .service-msg--self & {
-    color: rgba(255, 255, 255, 0.8);
+  &:disabled {
+    opacity: 0.55;
+    cursor: default;
   }
 }
 
