@@ -19,6 +19,7 @@ import {
   SendState,
 } from '@/hooks/useCustomerService';
 import { KfConnectionState } from '@/hooks/useKfWebSocket';
+import { useToast } from '@/hooks/useToast';
 import BaseModal from '@/components/BaseModal.vue';
 import iconBackUrl from '@/assets/images/common/icon_back_white.png?url';
 import avatarDefaultUrl from '@/assets/images/common/avatar_default.png?url';
@@ -37,6 +38,7 @@ import {
 
 const { t } = useI18n();
 const router = useRouter();
+const toast = useToast();
 const appStore = useAppStore();
 const userStore = useUserStore();
 const { isLoggedIn, loggedInAvatarUrl } = storeToRefs(userStore);
@@ -243,6 +245,8 @@ watch(showEmojiPanel, (open) => {
 
 onBeforeUnmount(() => {
   document.removeEventListener('click', handleDocumentClick);
+  document.removeEventListener('pointerdown', onActionMenuPointerDown);
+  clearLongPress();
   if (withdrawClock) window.clearInterval(withdrawClock);
 });
 
@@ -344,6 +348,127 @@ function canWithdraw(msg) {
 
 function handleWithdraw(msg) {
   withdrawMessage(msg.serverMessageId);
+  closeActionMenu();
+}
+
+/** 文本和链接可以复制；图片、视频没有正文时不出现「复制」 */
+function copyableText(msg) {
+  if (!msg) return '';
+  if (msg.contentType === ContentType.IMAGE || msg.contentType === ContentType.VIDEO) return '';
+  return String(msg.text || msg.linkUrl || '').trim();
+}
+
+function canOpenActionMenu(msg) {
+  return Boolean(copyableText(msg) || canWithdraw(msg) || msg.withdrawing);
+}
+
+/* ─── 长按 / 右键菜单：复制、撤回 ─── */
+const actionMenuId = ref('');
+const actionMenuStyle = ref({ left: '0px', top: '0px' });
+const actionMenuRef = ref(null);
+const actionMenuMsg = computed(
+  () => messages.value.find((item) => item.clientTempId === actionMenuId.value) || null,
+);
+let longPressTimer = null;
+let longPressFired = false;
+let longPressOrigin = null;
+
+function closeActionMenu() {
+  actionMenuId.value = '';
+}
+
+async function openActionMenu(msg, anchorEl) {
+  if (!canOpenActionMenu(msg) || !anchorEl) return;
+  actionMenuStyle.value = { left: '-9999px', top: '0px' };
+  actionMenuId.value = msg.clientTempId;
+  await nextTick();
+  const menu = actionMenuRef.value;
+  const rect = anchorEl.getBoundingClientRect();
+  const menuWidth = menu?.offsetWidth || 132;
+  const menuHeight = menu?.offsetHeight || 64;
+  // 自己的消息菜单放在气泡左侧，对方消息放在右侧，避免挡住头像
+  let left = isSelf(msg) ? rect.left - menuWidth - 8 : rect.right + 8;
+  let top = rect.top + rect.height / 2 - menuHeight / 2;
+  left = Math.max(8, Math.min(left, window.innerWidth - menuWidth - 8));
+  top = Math.max(8, Math.min(top, window.innerHeight - menuHeight - 8));
+  actionMenuStyle.value = { left: `${left}px`, top: `${top}px` };
+}
+
+function onBubbleContextMenu(event, msg) {
+  if (!canOpenActionMenu(msg)) return;
+  event.preventDefault();
+  openActionMenu(msg, event.currentTarget);
+}
+
+function clearLongPress() {
+  if (longPressTimer) {
+    window.clearTimeout(longPressTimer);
+    longPressTimer = null;
+  }
+  longPressOrigin = null;
+}
+
+function onBubbleTouchStart(event, msg) {
+  if (!canOpenActionMenu(msg)) return;
+  const touch = event.touches?.[0];
+  if (!touch) return;
+  clearLongPress();
+  longPressFired = false;
+  longPressOrigin = { x: touch.clientX, y: touch.clientY };
+  const anchor = event.currentTarget;
+  // H5 长按约半秒弹出，滑动时取消，避免和聊天滚动抢手势
+  longPressTimer = window.setTimeout(() => {
+    longPressTimer = null;
+    longPressFired = true;
+    openActionMenu(msg, anchor);
+  }, 480);
+}
+
+function onBubbleTouchMove(event) {
+  const touch = event.touches?.[0];
+  if (!touch || !longPressOrigin) return;
+  const moved = Math.abs(touch.clientX - longPressOrigin.x) > 8
+    || Math.abs(touch.clientY - longPressOrigin.y) > 8;
+  if (moved) clearLongPress();
+}
+
+function onBubbleClickCapture(event) {
+  // 长按结束后会跟着一次 click，拦住它，避免误开视频或链接
+  if (!longPressFired) return;
+  longPressFired = false;
+  event.preventDefault();
+  event.stopPropagation();
+}
+
+async function copyMenuMessage() {
+  const text = copyableText(actionMenuMsg.value);
+  if (!text) return;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const input = document.createElement('textarea');
+      input.value = text;
+      input.setAttribute('readonly', '');
+      input.style.position = 'fixed';
+      input.style.left = '-9999px';
+      document.body.appendChild(input);
+      input.select();
+      const ok = document.execCommand('copy');
+      document.body.removeChild(input);
+      if (!ok) throw new Error('copy');
+    }
+    toast.success(t('已复制'));
+  } catch {
+    toast.error(t('复制失败'));
+  }
+  closeActionMenu();
+}
+
+function onActionMenuPointerDown(event) {
+  if (!actionMenuId.value) return;
+  if (actionMenuRef.value?.contains(event.target)) return;
+  closeActionMenu();
 }
 
 function playVideo(msg) {
@@ -407,6 +532,7 @@ function confirmExit() {
 
 /* ─── 聊天区滚动时发送已读回执 ─── */
 function handleChatScroll() {
+  closeActionMenu();
   const el = chatBodyRef.value;
   if (!el) return;
   // 接近底部时发送已读
@@ -418,6 +544,7 @@ function handleChatScroll() {
 
 /* ─── 初始化：进入页面自动连接 ─── */
 onMounted(() => {
+  document.addEventListener('pointerdown', onActionMenuPointerDown);
   withdrawClock = window.setInterval(() => {
     nowTick.value = Date.now();
   }, 15_000);
@@ -498,7 +625,15 @@ onMounted(() => {
                 </span>
 
                 <div class="service-msg__content">
-                  <div class="service-msg__bubble">
+                  <div
+                    class="service-msg__bubble"
+                    @contextmenu="onBubbleContextMenu($event, msg)"
+                    @touchstart="onBubbleTouchStart($event, msg)"
+                    @touchmove="onBubbleTouchMove"
+                    @touchend="clearLongPress"
+                    @touchcancel="clearLongPress"
+                    @click.capture="onBubbleClickCapture"
+                  >
                     <!-- 文本消息 -->
                     <p v-if="msg.contentType === ContentType.TEXT" class="service-msg__text">
                       <template v-for="(seg, segIdx) in emoticonSegments(msg.text)" :key="segIdx">
@@ -582,16 +717,6 @@ onMounted(() => {
                       </button>
                     </div>
                   </div>
-                  <div v-if="canWithdraw(msg) || msg.withdrawing" class="service-msg__actions">
-                    <button
-                      type="button"
-                      class="service-msg__withdraw"
-                      :disabled="msg.withdrawing"
-                      @click="handleWithdraw(msg)"
-                    >
-                      {{ msg.withdrawing ? t('撤回中') : t('撤回') }}
-                    </button>
-                  </div>
                 </div>
 
                 <!-- 自己的头像：登录显示个人头像 -->
@@ -604,6 +729,43 @@ onMounted(() => {
             <div ref="messagesEndRef" />
           </div>
         </div>
+
+        <!-- 长按 / 右键：复制与撤回 -->
+        <Teleport to="body">
+          <div
+            v-if="actionMenuMsg"
+            ref="actionMenuRef"
+            class="service-action-menu"
+            :style="actionMenuStyle"
+            @contextmenu.prevent
+          >
+            <button
+              v-if="copyableText(actionMenuMsg)"
+              type="button"
+              class="service-action-menu__item"
+              @click="copyMenuMessage"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <rect x="8" y="8" width="11" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" />
+                <path d="M6 16H5.5A1.5 1.5 0 0 1 4 14.5v-10A1.5 1.5 0 0 1 5.5 3h8A1.5 1.5 0 0 1 15 4.5V6" fill="none" stroke="currentColor" stroke-width="1.7" />
+              </svg>
+              <span>{{ t('复制') }}</span>
+            </button>
+            <button
+              v-if="canWithdraw(actionMenuMsg) || actionMenuMsg.withdrawing"
+              type="button"
+              class="service-action-menu__item"
+              :disabled="actionMenuMsg.withdrawing"
+              @click="handleWithdraw(actionMenuMsg)"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M8.2 7.2H5.6a4.4 4.4 0 1 0 0 8.8H15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+                <path d="M8.4 4.4 5 7.2l3.4 2.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+              <span>{{ actionMenuMsg.withdrawing ? t('撤回中') : t('撤回') }}</span>
+            </button>
+          </div>
+        </Teleport>
 
         <!-- 底部输入区 -->
         <footer class="service-chat__footer">
@@ -1229,6 +1391,9 @@ onMounted(() => {
   @include mobile-only {
     padding: 9px 12px;
     border-radius: 8px;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
   }
 }
 
@@ -1363,25 +1528,39 @@ onMounted(() => {
   }
 }
 
-.service-msg__actions {
+.service-action-menu {
+  position: fixed;
+  z-index: 40;
   display: flex;
-  justify-content: flex-end;
-  margin-top: 6px;
+  align-items: stretch;
+  padding: 8px 6px;
+  border-radius: 12px;
+  background: #2f2f2f;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
 }
 
-.service-msg__withdraw {
-  height: 22px;
-  padding: 0 10px;
-  border: 1px solid rgba(var(--theme-text-rgb), 0.16);
-  border-radius: 11px;
-  background: #fff;
-  color: rgba(var(--theme-text-rgb), 0.62);
-  font-size: 11px;
-  line-height: 20px;
+.service-action-menu__item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 64px;
+  padding: 2px 10px;
+  border: 0;
+  background: transparent;
+  color: #fff;
+  font-size: 12px;
+  line-height: 1;
   cursor: pointer;
 
+  svg {
+    width: 22px;
+    height: 22px;
+  }
+
   &:disabled {
-    opacity: 0.55;
+    opacity: 0.5;
     cursor: default;
   }
 }
