@@ -2,8 +2,8 @@
  * 客服业务协调 composable（对齐 Android OnlineServiceCoordinator）。
  *
  * 串联 HTTP 初始化 → WebSocket 连接 → 消息收发 → 发送状态机。
- * Web 端不做 Room 本地持久化，消息仅保留在内存中；
- * 离线消息依赖 CONNECT 帧的 lastMessageId 由服务端补发。
+ * 聊天记录缓存在本地。CONNECT 的 lastMessageId 告诉服务端从哪里补发。
+ * 离开未满 10 分钟再进来只补新消息；超过 10 分钟才从 0 重新拉历史。
  */
 import { ref, reactive, computed, watch, onBeforeUnmount } from 'vue';
 import { useI18n } from 'vue-i18n';
@@ -38,6 +38,8 @@ const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/bmp'
 const KF_WITHDRAWN_KEY = 'mysport:kf-withdrawn-ids';
 /** 当前会话消息缓存，撤回时同步删掉 */
 const KF_MSG_CACHE_KEY = 'mysport:kf-message-cache';
+/** 历史游标：lastMessageId + 上次离开时间，刷新后仍按 10 分钟决定是否重拉 */
+const KF_SYNC_KEY = 'mysport:kf-sync';
 
 // 访客身份：未登录时也允许连接客服（对齐 Android SportsOnlineServiceHost 的 guest 分支）。
 // 用持久化到 localStorage 的稳定随机 id 充当浏览器「设备指纹」，
@@ -181,6 +183,11 @@ export function useCustomerService() {
   let lastMessageId = 0;
   let lastAutoReplyAt = 0;
   let lastPageClosedAt = 0;
+  /** 本次进页已经决定过是否重拉历史，同页重连不再把游标打回 0 */
+  let historyCursorToken = '';
+  let connectAccount = '';
+  let connectUserName = '';
+  let connectAvatar = '';
   const ackTimeoutMap = new Map();
   let generation = 0; // 账号版本号
 
@@ -359,6 +366,8 @@ export function useCustomerService() {
       if (!selfSendId) selfSendId = visitorToken;
       if (gen !== generation) return;
       restoreMessageCache();
+      // 10 分钟内复用游标，避免每次进入 / 刷新都让服务端重放全部历史
+      applyHistoryCursor();
 
       // 访客昵称追加 token 后四位，便于客服区分不同访客
       if (identity.identityKey.startsWith('guest:')) {
@@ -393,10 +402,13 @@ export function useCustomerService() {
 
       // 3. 建立 WebSocket（带账号 / 昵称 / 公网头像）
       const wsUrl = buildKfWebSocketUrl(kfBase);
+      connectAccount = identity.account;
+      connectUserName = identity.userName;
+      connectAvatar = identity.avatar;
       const connectPayload = buildConnectFrame(
-        identity.account,
-        identity.userName,
-        identity.avatar,
+        connectAccount,
+        connectUserName,
+        connectAvatar,
       );
 
       ws.connect(wsUrl, connectPayload);
@@ -492,6 +504,8 @@ export function useCustomerService() {
     const clientTempId = extend?.tempId || json.tempId;
     const serverMessageId = json.messageId ?? extend?.messageId;
     if (serverMessageId != null && withdrawnIds.has(String(serverMessageId))) return;
+    // 自己发的和客服发的都要推进游标，否则下次 CONNECT 仍从 0 重放
+    if (serverMessageId != null) updateLastMessageId(serverMessageId);
     // 保存服务端 localId，撤回通知通过该字段定位原消息。
     const serverLocalId = json.localId || extend?.localId || null;
 
@@ -503,7 +517,6 @@ export function useCustomerService() {
         existing.sendState = SendState.SENT;
         existing.errorMessage = '';
         cancelAckTimeout(clientTempId);
-        updateLastMessageId(serverMessageId);
         return;
       }
     }
@@ -540,14 +553,6 @@ export function useCustomerService() {
     });
 
     messages.value.push(msg);
-
-    // 推进离线消息游标
-    if (
-      direction !== MessageDirection.TO_OPERATOR &&
-      serverMessageId
-    ) {
-      updateLastMessageId(serverMessageId);
-    }
   }
 
   function resolveContentType(frameType, extend) {
@@ -596,9 +601,11 @@ export function useCustomerService() {
   }
 
   function updateLastMessageId(id) {
-    if (id && id > lastMessageId) {
-      lastMessageId = id;
-    }
+    const next = greaterMessageId(lastMessageId, id);
+    if (String(next) === String(lastMessageId)) return;
+    lastMessageId = next;
+    writeKfSync({ lastMessageId: next });
+    refreshConnectPayload();
   }
 
   /* ─── ACK 处理 ─── */
@@ -614,6 +621,7 @@ export function useCustomerService() {
       msg.sendState = SendState.SENT;
       msg.errorMessage = '';
       cancelAckTimeout(clientTempId);
+      updateLastMessageId(msg.serverMessageId);
     }
   }
 
@@ -696,6 +704,7 @@ export function useCustomerService() {
     const queued = ws.send(buildAutoReplyFrame());
     if (queued) {
       lastAutoReplyAt = now;
+      writeKfSync({ lastAutoReplyAt: now });
     }
   }
 
@@ -980,17 +989,118 @@ export function useCustomerService() {
 
   /* ─── 断开连接（对齐 disconnectWhenPageClosed） ─── */
 
-  function disconnect() {
+  function persistLeaveStamp() {
+    if (!visitorToken) return;
+    // 记下离开时间。10 分钟内再进只补新消息，超过才重新拉历史
     lastPageClosedAt = Date.now();
+    const saved = readKfSync();
+    const savedId = saved && saved.token === visitorToken ? saved.lastMessageId : 0;
+    writeKfSync({
+      lastClosedAt: lastPageClosedAt,
+      // 历史还没回放完时不要用 0 覆盖已经记过的游标
+      lastMessageId: greaterMessageId(savedId, lastMessageId),
+      lastAutoReplyAt,
+    });
+  }
+
+  function disconnect() {
+    persistLeaveStamp();
     clearAllAckTimeouts();
     ws.disconnect();
   }
 
   /* ─── 生命周期清理 ─── */
 
+  // 刷新时组件卸载可能来不及，pagehide 先把离开时间写下去
+  window.addEventListener('pagehide', persistLeaveStamp);
+
   onBeforeUnmount(() => {
+    window.removeEventListener('pagehide', persistLeaveStamp);
     disconnect();
   });
+
+  /* ─── 历史游标：10 分钟内不重拉，超时才让服务端从 0 补发 ─── */
+
+  function readKfSync() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(KF_SYNC_KEY) || 'null');
+      return raw && typeof raw === 'object' ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function writeKfSync(patch) {
+    if (!visitorToken) return;
+    const prev = readKfSync();
+    const base = prev && prev.token === visitorToken ? prev : { token: visitorToken };
+    try {
+      localStorage.setItem(KF_SYNC_KEY, JSON.stringify({ ...base, token: visitorToken, ...patch }));
+    } catch { /* 游标写失败时下次进入会重新拉历史 */ }
+  }
+
+  /** 只比较十进制 messageId，避免 UUID 把游标比乱 */
+  function normalizeMessageId(id) {
+    if (id == null || id === '' || id === 0 || id === '0') return null;
+    const digits = String(id).trim();
+    if (!/^\d+$/.test(digits)) return null;
+    const stripped = digits.replace(/^0+/, '');
+    return stripped || null;
+  }
+
+  function greaterMessageId(current, incoming) {
+    const next = normalizeMessageId(incoming);
+    const prev = normalizeMessageId(current);
+    if (!next) return prev ? asMessageCursor(prev) : 0;
+    if (!prev) return asMessageCursor(next);
+    if (next.length !== prev.length) {
+      return next.length > prev.length ? asMessageCursor(next) : asMessageCursor(prev);
+    }
+    return next > prev ? asMessageCursor(next) : asMessageCursor(prev);
+  }
+
+  function asMessageCursor(digits) {
+    if (!digits) return 0;
+    if (digits.length > 15) return digits;
+    return Number(digits);
+  }
+
+  function maxCachedMessageId() {
+    let best = 0;
+    for (const msg of messages.value) {
+      best = greaterMessageId(best, msg.serverMessageId);
+    }
+    return best;
+  }
+
+  function refreshConnectPayload() {
+    if (!visitorToken || (!connectAccount && !connectUserName)) return;
+    ws.setConnectPayload(buildConnectFrame(connectAccount, connectUserName, connectAvatar));
+  }
+
+  /**
+   * 离开不足 10 分钟：带上已有 lastMessageId，服务端只补这之后的消息。
+   * 超过 10 分钟或没有离开记录：lastMessageId 用 0，重新拉历史。
+   */
+  function applyHistoryCursor() {
+    if (historyCursorToken === visitorToken) return;
+    historyCursorToken = visitorToken;
+
+    const saved = readKfSync();
+    const sameVisitor = saved && saved.token === visitorToken;
+    const closedAt = sameVisitor ? Number(saved.lastClosedAt) || 0 : 0;
+    const withinWindow = closedAt > 0 && Date.now() - closedAt < AUTO_REPLY_INTERVAL_MS;
+    if (!withinWindow) {
+      lastMessageId = 0;
+      lastPageClosedAt = 0;
+      lastAutoReplyAt = 0;
+      return;
+    }
+
+    lastPageClosedAt = closedAt;
+    lastAutoReplyAt = Number(saved.lastAutoReplyAt) || 0;
+    lastMessageId = greaterMessageId(saved.lastMessageId, maxCachedMessageId());
+  }
 
   /* ─── 本地消息缓存：撤回通知要能删掉缓存，历史回放不再插入 ─── */
 

@@ -244,6 +244,11 @@ export function useKfWebSocket({ onFrame, onStateChange }) {
     }
   }
 
+  /** 游标前进后更新 CONNECT 帧，避免断线重连仍用旧 lastMessageId 把历史再拉一遍 */
+  function setConnectPayload(payload) {
+    pendingConnectPayload = payload;
+  }
+
   return {
     /** 当前连接状态 */
     state,
@@ -257,5 +262,7 @@ export function useKfWebSocket({ onFrame, onStateChange }) {
     fail,
     /** 手动重试 */
     retryConnect,
+    /** 更新待发送的 CONNECT 帧 */
+    setConnectPayload,
   };
 }
