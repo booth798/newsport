@@ -68,7 +68,10 @@ export function getRefreshToken() {
 }
 
 export function setToken(token, refreshToken) {
-  if (token) localStorage.setItem('mysport:token', token);
+  if (token) {
+    suppressForceLogout = false;
+    localStorage.setItem('mysport:token', token);
+  }
   if (refreshToken) localStorage.setItem('mysport:refresh_token', refreshToken);
   if (import.meta.env.DEV) {
     const stored = localStorage.getItem('mysport:token');
@@ -80,14 +83,21 @@ export function setToken(token, refreshToken) {
   }
 }
 
-/** 用户主动退出或改密后清会话时，短时间内忽略挤下线提示，避免误报 */
+/**
+ * 用户主动退出或修改登录密码后，直到下次登录前都不再弹「其他设备登录已下线」。
+ * 登出接口和随后失效的请求经常带回 LOGGED_IN_ELSEWHERE，不能当成被挤下线。
+ */
 let suppressForceLogout = false;
+
+export function isVoluntaryLogout() {
+  return suppressForceLogout;
+}
 
 export function markVoluntaryLogout() {
   suppressForceLogout = true;
-  window.setTimeout(() => {
-    suppressForceLogout = false;
-  }, 1500);
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('mysport:voluntary-logout'));
+  }
 }
 
 export function clearToken({ broadcast = true } = {}) {

@@ -26,6 +26,7 @@ import { useUserStore } from '@/store/modules/user';
 import { useWalletWs } from '@/hooks/useWalletWs';
 import { useAuthStorageSync } from '@/hooks/useAuthStorageSync';
 import { loadErrorCodes } from '@/api/errorCodes';
+import { isVoluntaryLogout } from '@/api/request';
 
 function getRouteDepth(path) {
   return path.replace(/\/$/, '').split('/').filter(Boolean).length;
@@ -111,15 +112,27 @@ watch(
 watch(() => route.fullPath, syncDocumentTitle);
 
 function onSessionExpired() {
+  // 主动退出 / 改密会清掉 token，随后的 401 不能再当成被挤下线。
+  if (isVoluntaryLogout()) {
+    appStore.closeForceLogoutAlert();
+    return;
+  }
   userStore.clearWebLogin();
-  // clearToken 触发会话失效时，统一展示需要重新登录的提示。
-  appStore.openForceLogoutAlert();
+  appStore.openForceLogoutAlert('TOKEN_EXPIRED');
 }
 
 function onForceLogout(event) {
+  if (isVoluntaryLogout()) {
+    appStore.closeForceLogoutAlert();
+    return;
+  }
   userStore.clearWebLogin();
   // 透传后端业务错误码，供强制退出弹窗区分登录过期与异地登录。
   appStore.openForceLogoutAlert(event.detail?.code || '');
+}
+
+function onVoluntaryLogout() {
+  appStore.closeForceLogoutAlert();
 }
 
 onMounted(async () => {
@@ -127,6 +140,7 @@ onMounted(async () => {
   window.addEventListener('resize', syncViewport, { passive: true });
   window.addEventListener('mysport:session-expired', onSessionExpired);
   window.addEventListener('mysport:force-logout', onForceLogout);
+  window.addEventListener('mysport:voluntary-logout', onVoluntaryLogout);
 
   appStore.loadPublicConfig().catch(() => {});
   loadErrorCodes();
@@ -142,6 +156,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('resize', syncViewport);
   window.removeEventListener('mysport:session-expired', onSessionExpired);
   window.removeEventListener('mysport:force-logout', onForceLogout);
+  window.removeEventListener('mysport:voluntary-logout', onVoluntaryLogout);
 });
 
 const toastRef = ref(null);
