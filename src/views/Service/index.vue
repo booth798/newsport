@@ -746,8 +746,8 @@ onMounted(() => {
               @click="copyMenuMessage"
             >
               <svg viewBox="0 0 24 24" aria-hidden="true">
-                <rect x="8" y="8" width="11" height="13" rx="2" fill="none" stroke="currentColor" stroke-width="1.7" />
-                <path d="M6 16H5.5A1.5 1.5 0 0 1 4 14.5v-10A1.5 1.5 0 0 1 5.5 3h8A1.5 1.5 0 0 1 15 4.5V6" fill="none" stroke="currentColor" stroke-width="1.7" />
+                <rect x="8.4" y="8.2" width="10.6" height="11.6" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.6" />
+                <path d="M6.4 15.2V6.6A1.6 1.6 0 0 1 8 5h8.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" />
               </svg>
               <span>{{ t('复制') }}</span>
             </button>
@@ -759,8 +759,10 @@ onMounted(() => {
               @click="handleWithdraw(actionMenuMsg)"
             >
               <svg viewBox="0 0 24 24" aria-hidden="true">
-                <path d="M8.2 7.2H5.6a4.4 4.4 0 1 0 0 8.8H15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
-                <path d="M8.4 4.4 5 7.2l3.4 2.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                <!-- 向左回转，对齐截图里的撤回箭头，不是闭环 -->
+                <path d="M15.2 6.4H9.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
+                <path d="M11.6 3.6 8.2 6.4l3.4 2.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+                <path d="M15.2 6.4c2.7 0 4.5 1.8 4.5 4.3 0 2.6-1.9 4.5-4.7 4.5H8.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" />
               </svg>
               <span>{{ actionMenuMsg.withdrawing ? t('撤回中') : t('撤回') }}</span>
             </button>
@@ -1533,10 +1535,10 @@ onMounted(() => {
   z-index: 40;
   display: flex;
   align-items: stretch;
-  padding: 8px 6px;
-  border-radius: 12px;
-  background: #2f2f2f;
-  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+  padding: 8px 2px 7px;
+  border-radius: 8px;
+  background: #3a3a3a;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.22);
 }
 
 .service-action-menu__item {
@@ -1544,19 +1546,19 @@ onMounted(() => {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  min-width: 64px;
-  padding: 2px 10px;
+  gap: 5px;
+  min-width: 56px;
+  padding: 0 10px;
   border: 0;
   background: transparent;
   color: #fff;
-  font-size: 12px;
+  font-size: 11px;
   line-height: 1;
   cursor: pointer;
 
   svg {
-    width: 22px;
-    height: 22px;
+    width: 20px;
+    height: 20px;
   }
 
   &:disabled {
