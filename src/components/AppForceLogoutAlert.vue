@@ -12,11 +12,11 @@ const router = useRouter();
 const appStore = useAppStore();
 const { forceLogoutAlertOpen, forceLogoutCode } = storeToRefs(appStore);
 
-// 仅未授权错误提示登录过期，其余强制退出原因沿用异地登录文案。
+// 只有异地登录用「其他设备」文案，登录过期和其他强制退出不混用。
 const alertMessage = computed(() => (
-  forceLogoutCode.value === 'UNAUTHORIZED'
-    ? t('您的登录已过期，请重新登录')
-    : t('您的账号已在其他设备登录，本次登录已下线')
+  forceLogoutCode.value === 'LOGGED_IN_ELSEWHERE'
+    ? t('您的账号已在其他设备登录，本次登录已下线')
+    : t('您的登录已过期，请重新登录')
 ));
 
 function confirm() {

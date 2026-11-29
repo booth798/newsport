@@ -80,10 +80,21 @@ export function setToken(token, refreshToken) {
   }
 }
 
-export function clearToken() {
+/** 用户主动退出或改密后清会话时，短时间内忽略挤下线提示，避免误报 */
+let suppressForceLogout = false;
+
+export function markVoluntaryLogout() {
+  suppressForceLogout = true;
+  window.setTimeout(() => {
+    suppressForceLogout = false;
+  }, 1500);
+}
+
+export function clearToken({ broadcast = true } = {}) {
   localStorage.removeItem('mysport:token');
   localStorage.removeItem('mysport:refresh_token');
-  if (typeof window !== 'undefined') {
+  // 主动退出不广播会话失效，否则会弹出「其他设备登录已下线」
+  if (broadcast && !suppressForceLogout && typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('mysport:session-expired'));
   }
 }
@@ -144,6 +155,7 @@ async function tryRefreshToken() {
 let forceLogoutFired = false;
 
 function checkForceLogout(msgCode) {
+  if (suppressForceLogout) return;
   if (!msgCode || forceLogoutFired) return;
   if (!isForceLogoutCode(msgCode)) return;
   forceLogoutFired = true;

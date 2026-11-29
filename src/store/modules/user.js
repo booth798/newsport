@@ -1,7 +1,7 @@
 import { defineStore } from 'pinia';
 
 import { clearSession, reloadSessionFromStorage } from '@/api/encrypt';
-import { clearToken, setToken } from '@/api/request';
+import { clearToken, markVoluntaryLogout, setToken } from '@/api/request';
 import { fetchBalance } from '@/api/finance';
 import { fetchProfileSummary, fetchVipLevels } from '@/api/user';
 import { resolveAvatarUrl } from '@/api/upload';
@@ -228,10 +228,11 @@ export const useUserStore = defineStore('user', {
       return walletRequest;
     },
     /**
-     * @param {{ syncOnly?: boolean }} [opts]
+     * @param {{ syncOnly?: boolean, voluntary?: boolean }} [opts]
      * syncOnly：他页已改写 localStorage，本页只清内存，避免再清掉新账号会话。
+     * voluntary：用户主动退出或修改登录密码，不提示「其他设备登录已下线」。
      */
-    clearWebLogin({ syncOnly = false } = {}) {
+    clearWebLogin({ syncOnly = false, voluntary = false } = {}) {
       this.isLoggedIn = false;
       this.customer = null;
       this.userProfile = null;
@@ -241,9 +242,10 @@ export const useUserStore = defineStore('user', {
         lastSyncedToken = '';
         return;
       }
+      if (voluntary) markVoluntaryLogout();
       const hasToken = Boolean(localStorage.getItem(TOKEN_STORAGE_KEY));
       // 请求层可能已清除 token 并派发失效事件，避免重复派发造成递归清理。
-      if (hasToken) clearToken();
+      if (hasToken) clearToken({ broadcast: !voluntary });
       lastSyncedToken = '';
       clearSession();
       persistCustomer(null);

@@ -4,6 +4,7 @@ import { useI18n } from 'vue-i18n';
 import { useRouter } from 'vue-router';
 import { storeToRefs } from 'pinia';
 import { logoutApi } from '@/api/user';
+import { markVoluntaryLogout } from '@/api/request';
 import { useToast } from '@/hooks/useToast';
 import { useAppStore } from '@/store/modules/app';
 import { useUserStore } from '@/store/modules/user';
@@ -34,13 +35,15 @@ function close() {
 async function confirmLogout() {
   if (submitting.value) return;
   submitting.value = true;
+  // 先标记主动退出，避免登出接口返回 401 时被当成异地登录
+  markVoluntaryLogout();
   try {
     try {
       await logoutApi();
     } catch {
       // 后端登出失败时仍清理本地登录态，避免用户停留在失效会话。
     }
-    userStore.clearWebLogin();
+    userStore.clearWebLogin({ voluntary: true });
     toast.success(t('操作成功'));
     appStore.closeLogoutConfirm();
     router.push('/');

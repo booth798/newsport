@@ -6,6 +6,7 @@ import { useAppStore } from '@/store/modules/app';
 import { storeToRefs } from 'pinia';
 
 import { changePassword } from '@/api/user';
+import { markVoluntaryLogout } from '@/api/request';
 import {
   WITHDRAW_PASSWORD_MAX_LENGTH,
   isValidWithdrawPassword,
@@ -135,6 +136,7 @@ async function handleSave() {
 
   try {
     submitting.value = true;
+    if (activeSection.value === 'login') markVoluntaryLogout();
     await changePassword(activeSection.value, current, newPassword);
     if (activeSection.value === 'withdraw') {
       userStore.updateUserProfile({ withdrawPasswordSet: true });
@@ -144,7 +146,7 @@ async function handleSave() {
     close();
     if (activeSection.value === 'login') {
       // 登录密码变更后当前凭证失效，清理会话并要求使用新密码重新登录。
-      userStore.clearWebLogin();
+      userStore.clearWebLogin({ voluntary: true });
       appStore.openLoginModal();
     }
   } catch (e){
