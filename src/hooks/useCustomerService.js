@@ -31,7 +31,6 @@ const __DEV__ = import.meta.env.DEV;
 const MESSAGE_ACK_TIMEOUT_MS = 15_000;
 const AUTO_REPLY_INTERVAL_MS = 10 * 60 * 1_000;
 const MAX_IMAGE_SIZE = 10 * 1024 * 1024; // 10MB
-const MAX_VIDEO_SIZE = 100 * 1024 * 1024; // 100MB
 const WITHDRAW_WINDOW_MS = 5 * 60 * 1000;
 const ALLOWED_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/bmp', 'image/webp'];
 /** 已撤回的服务端 messageId，用于离线通知幂等，并挡住历史回放再次插入 */
@@ -188,6 +187,8 @@ export function useCustomerService() {
   let connectAccount = '';
   let connectUserName = '';
   let connectAvatar = '';
+  /** getConfig.json 的 videoMaxFileSize，字节。0 表示后台没给上限，前端不拦 */
+  let videoMaxFileSize = 0;
   const ackTimeoutMap = new Map();
   let generation = 0; // 账号版本号
 
@@ -397,6 +398,8 @@ export function useCustomerService() {
       kfName.value = config.kfName || '';
       // kfAvatar 是相对路径（如 /profile/upload/...），需拼接 kfBase 得到完整 URL
       kfAvatar.value = buildKfImageUrl(kfBase, config.kfAvatar) || '';
+      // 后台没下发或不是正整数时不在本地卡大小，避免和服务器限制不一致
+      videoMaxFileSize = readVideoMaxFileSize(config);
 
       if (__DEV__) console.log('[KF] 配置获取成功', { receiveId, kfName: kfName.value });
 
@@ -819,8 +822,9 @@ export function useCustomerService() {
 
   async function sendVideo(file) {
     if (!file) return;
-    if (file.size > MAX_VIDEO_SIZE) {
-      toast.error(t('视频过大'));
+    // 选中后立刻按后台上限拦截，避免先上传再等服务端返回「文件过大」
+    if (videoMaxFileSize > 0 && file.size > videoMaxFileSize) {
+      toast.error(t('视频过大', { size: formatByteSize(videoMaxFileSize) }));
       return;
     }
 
@@ -885,7 +889,9 @@ export function useCustomerService() {
       msg.sendState = SendState.FAILED;
       const raw = e?.message || '';
       msg.errorMessage = raw === 'VIDEO_TOO_LARGE'
-        ? t('视频过大')
+        ? (videoMaxFileSize > 0
+          ? t('视频过大', { size: formatByteSize(videoMaxFileSize) })
+          : t('视频过大未知'))
         : raw === 'VIDEO_UNREADABLE'
           ? t('视频读取失败')
           : (raw || t('发送失败'));
@@ -1162,6 +1168,25 @@ export function useCustomerService() {
   watch(messages, () => persistMessageCache(), { deep: true });
 
   /* ─── 工具函数 ─── */
+
+  /** 只接受正数字节数；缺字段、0、非法值都当成「后台未限制」 */
+  function readVideoMaxFileSize(config) {
+    const size = Number(config?.videoMaxFileSize);
+    if (!Number.isFinite(size) || size <= 0) return 0;
+    return size;
+  }
+
+  /** 把字节数收成用户能看懂的大小，整 MB 不带小数 */
+  function formatByteSize(bytes) {
+    const mb = bytes / (1024 * 1024);
+    if (mb >= 1) {
+      const rounded = bytes % (1024 * 1024) === 0 ? mb : Math.round(mb * 10) / 10;
+      return `${rounded}MB`;
+    }
+    const kb = Math.max(1, Math.round(bytes / 1024));
+    return `${kb}KB`;
+  }
+
 
   function tryParseJson(str) {
     try { return JSON.parse(str); } catch { return null; }
